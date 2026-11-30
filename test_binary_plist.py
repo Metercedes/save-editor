@@ -60,6 +60,26 @@ class BinarySaveTests(unittest.TestCase):
             self.assertEqual(len(result), len(original))
             self.assertLessEqual(sum(a != b for a, b in zip(original, result)), 2)
 
+    def test_seeded_mutations_preserve_neighbouring_bytes(self):
+        rng = random.Random(40467)
+        # Use a fixed key order so each interpreter mutates the same input.
+        fixture = plistlib.dumps({"rank": 300, "label": "field", "data": b"synthetic"},
+                                 fmt=plistlib.FMT_BINARY, sort_keys=True)
+        accepted = 0
+        for _ in range(4000):
+            candidate = bytearray(fixture)
+            candidate[rng.randrange(8, len(candidate))] ^= 1 << rng.randrange(8)
+            try:
+                result = apply_edit(bytes(candidate), JsonEdit("/rank", "301"))
+            except ValueError:
+                continue
+            accepted += 1
+            self.assertEqual(len(result), len(candidate))
+            self.assertLessEqual(sum(a != b for a, b in zip(result, candidate)), 2)
+            self.assertEqual(plistlib.loads(result)["rank"], 301)
+        self.assertGreater(accepted, 0)
+        self.assertLess(accepted, 4000)
+
     def test_zlib_json_and_transport_integrity(self):
         raw = b'{ "x" : 1, "other": 2.0000 }'
         stream = zlib.compress(raw)
