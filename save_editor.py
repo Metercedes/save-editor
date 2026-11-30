@@ -1,4 +1,4 @@
-"""Edit a scalar in a local UTF-8 JSON or gzip save without reserialising other fields."""
+"""Edit a field in a local JSON or binary plist save while preserving surrounding bytes."""
 
 import argparse
 import gzip
@@ -9,6 +9,8 @@ import tempfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
+
+from binary_plist import edit_integer
 
 LIMIT = 2 * 1024 * 1024
 MAX_NODES = 100_000
@@ -103,18 +105,26 @@ class Document:
 def unpack(data):
     if len(data) > LIMIT:
         raise ValueError("input exceeds 2 MiB")
-    compressed = data.startswith(b"\x1f\x8b")
-    if compressed:
-        stream = zlib.decompressobj(31)
-        data = stream.decompress(data, LIMIT + 1)
-        if len(data) > LIMIT or not stream.eof or stream.unused_data:
-            raise ValueError("expected one complete gzip member within 2 MiB")
+    # The zlib prefix 0x38 0x30 also starts a valid standalone JSON number.
+    if data.startswith(b"8") and data.isascii() and NUMBER.fullmatch(data.rstrip(b" \t\r\n").decode("ascii")):
+        return data, "plain"
+    if data.startswith(b"\x1f\x8b"):
+        framing = "gzip"
+    elif (len(data) >= 2 and data[0] & 15 == 8 and data[0] >> 4 <= 7
+          and int.from_bytes(data[:2], "big") % 31 == 0):
+        framing = "zlib"
+    else:
+        return data, "plain"
+    stream = zlib.decompressobj(31 if framing == "gzip" else 15)
+    payload = stream.decompress(data, LIMIT + 1)
+    if len(payload) > LIMIT or not stream.eof or stream.unused_data:
+        raise ValueError(f"expected one complete {framing} stream within 2 MiB")
+    return payload, framing
+
+
+def edit_json(data, edit):
     prefix = BOM if data.startswith(BOM) else b""
-    return data[len(prefix):].decode("utf-8"), compressed, prefix
-
-
-def apply_edit(data, edit):
-    text, compressed, prefix = unpack(data)
+    text = data[len(prefix):].decode("utf-8")
     document = Document(text, edit.pointer)
     if document.span is None:
         raise ValueError("field does not exist")
@@ -130,10 +140,25 @@ def apply_edit(data, edit):
     payload = prefix + expected.encode("utf-8")
     if len(payload) > LIMIT:
         raise ValueError("edited payload exceeds 2 MiB")
-    result = gzip.compress(payload, mtime=0) if compressed else payload
-    decoded, framing, mark = unpack(result)
-    checked = Document(decoded, edit.pointer).span
-    if (decoded, framing, mark) != (expected, compressed, prefix) or checked != (start, start + len(lexeme), kind):
+    checked = Document(payload[len(prefix):].decode("utf-8"), edit.pointer).span
+    if checked != (start, start + len(lexeme), kind):
+        raise ValueError("JSON export verification failed")
+    return payload
+
+
+def apply_edit(data, edit):
+    payload, framing = unpack(data)
+    if payload.startswith(b"bplist00"):
+        expected = edit_integer(payload, segments(edit.pointer), edit.value)
+    else:
+        expected = edit_json(payload, edit)
+    if framing == "gzip":
+        result = gzip.compress(expected, mtime=0)
+    elif framing == "zlib":
+        result = zlib.compress(expected)
+    else:
+        result = expected
+    if unpack(result) != (expected, framing):
         raise ValueError("export verification failed")
     return result
 
